@@ -368,3 +368,10 @@ label.pick-row { cursor: pointer; }
 .signin .section-note { margin-bottom: 18px; }
 .signin .btn { margin-top: 10px; }
 .tagline.warn-text { color: var(--text); font-weight: 500; }
+
+/* Add Osmosis video: what a pasted YouTube link gave */
+.field-note { margin: 6px 2px 0; font-size: var(--f-foot); color: var(--muted); line-height: 1.4; overflow-wrap: anywhere; }
+.field-note .spin { display: inline-block; width: 12px; height: 12px; margin-right: 6px; vertical-align: -1px; border-radius: 50%;
+  border: 2px solid currentColor; border-right-color: transparent; animation: spin 0.8s linear infinite; }
+.field-note.warn-text { color: var(--text); font-weight: 500; }
+.link-btn { border: 0; background: none; padding: 0; font: inherit; font-weight: 500; color: var(--accent-text); cursor: pointer; }

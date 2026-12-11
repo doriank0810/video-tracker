@@ -54,6 +54,8 @@
 
   /* Osmosis ids are "o" + 10 hex digits (here and on the Mac); never a catalog id. */
   const OSMOSIS_ID = /^o[0-9a-f]{10}$/;
+  const YOUTUBE_ID = /^[A-Za-z0-9_-]{11}$/;       // same as store.YOUTUBE_ID
+  const youtubeOk = (v) => typeof v === "string" && YOUTUBE_ID.test(v);
   const idSet = (ids) => (ids instanceof Set ? ids : new Set(Array.isArray(ids) ? ids : []));
   const osmosisId = (id, cat) => OSMOSIS_ID.test(id) && !cat.has(id);
 
@@ -131,7 +133,11 @@
       else v.applied = a;
     }
     const osmosis = {};
-    for (const [id, o] of Object.entries(doc.osmosis)) if (osmosisId(id, cat) && isObj(o) && !o.removed) osmosis[id] = { title: o.title, added: o.added };
+    for (const [id, o] of Object.entries(doc.osmosis)) {
+      if (!osmosisId(id, cat) || !isObj(o) || o.removed) continue;
+      osmosis[id] = { title: o.title, added: o.added };
+      if (youtubeOk(o.youtube)) osmosis[id].youtube = o.youtube;
+    }
     const open = {};
     for (const r of Object.values(doc.requests)) {
       if (isObj(r) && !doc.results[r.id] && (!open[r.video] || tsMs(r.at) > tsMs(open[r.video].at))) open[r.video] = r;
@@ -806,13 +812,37 @@
       async addOsmosis(b) {
         const title = String(b.title || "").split(/\s+/).filter(Boolean).join(" ").slice(0, 200);
         if (!title) throw err("Type the Osmosis video's title");
+        const yt = b.youtube || null;
+        if (yt !== null && !youtubeOk(yt)) throw err("Not a YouTube video id");
+        const same = yt && Object.keys(view().osmosis).find((k) => view().osmosis[k].youtube === yt);
+        if (same) return { id: same, existing: true };
         const tags = Array.isArray(b.tags) ? [...new Set(b.tags)].slice(0, 30) : [];
         const id = "o" + Array.from(crypto.getRandomValues(new Uint8Array(5)), (x) => x.toString(16).padStart(2, "0")).join("");
         const t = stamp();
         doc.osmosis[id] = { title, added: t, updated: t };
+        if (yt) doc.osmosis[id].youtube = yt;
         doc.videos[id] = { status: null, date: null, item: null, tags, updated: t };
         changed();
         return { id };
+      },
+
+      /* The title of a YouTube video, asked of YouTube directly (oEmbed answers this page's origin). */
+      async youtubeTitle(b) {
+        if (!youtubeOk(b.id)) throw err("Not a YouTube video id");
+        const ctl = new AbortController();
+        const stop = setTimeout(() => ctl.abort(), 5000);
+        try {
+          const url = "https://www.youtube.com/oembed?url=" + encodeURIComponent("https://www.youtube.com/watch?v=" + b.id) + "&format=json";
+          const r = await fetch(url, { signal: ctl.signal, credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store" });
+          const d = r.ok ? await r.json() : null;
+          if (!d || typeof d.title !== "string" || !d.title.trim()) throw new Error("no title");
+          return { id: b.id, title: d.title.replace(/\s+/g, " ").trim().slice(0, 300),
+            author: typeof d.author_name === "string" ? d.author_name.replace(/\s+/g, " ").trim().slice(0, 200) : "" };
+        } catch (e) {
+          throw err("Couldn't read the title, type it");
+        } finally {
+          clearTimeout(stop);
+        }
       },
 
       async removeOsmosis(b) {

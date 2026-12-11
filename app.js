@@ -43,6 +43,7 @@ const ICON = {
   chevL: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>',
   x: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>',
   play: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M7 5v14l12-7z"/></svg>',
+  external: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg>',
   folder: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
   plus: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
 };
@@ -92,12 +93,14 @@ const localBackend = {
   apply: (b) => api("/api/apply", b),
   undo: (b) => api("/api/undo", b),
   addOsmosis: (b) => api("/api/osmosis", b),
+  youtubeTitle: (b) => api("/api/youtube-title", b),
   removeOsmosis: (b) => api("/api/osmosis/remove", b),
   play: (b) => api("/api/play", b),
   refresh: () => api("/api/refresh", {}),
   phoneLink: () => api("/api/phone-link"),
 };
 
+const YT = window.VTYouTube || null;          // web/youtube.js: reading a pasted YouTube link
 const backend = window.VTOnline ? window.VTOnline.backend({ render: onRemoteChange, toast }) : localBackend;
 const ONLINE = !!backend.online;
 
@@ -108,7 +111,8 @@ function entry(id) { return S.state.videos[id] || {}; }
 function allVideos() {
   const out = S.catalog.videos.slice();
   for (const [id, o] of Object.entries(S.state.osmosis || {})) {
-    out.push({ id, kind: "osmosis", file: false, course: "Osmosis", chapter: "", section: "", title: o.title, tags: [], added: o.added });
+    const youtube = YT && YT.validId(o.youtube) ? o.youtube : null;
+    out.push({ id, kind: "osmosis", file: false, course: "Osmosis", chapter: "", section: "", title: o.title, tags: [], added: o.added, youtube });
   }
   return out;
 }
@@ -571,6 +575,7 @@ function videoSheetHTML(sh, i) {
   }
   const canSend = !e.applied && !e.pending && !sh.preview && !req && tags.length;
   const playBtn = ONLINE ? "" : v.file ? `<button class="btn secondary block" data-action="play">${v.ext === "mkv" ? ICON.folder + "Show in Finder on the Mac" : ICON.play + "Play on the Mac"}</button>` : "";
+  const ytBtn = v.youtube ? `<a class="btn secondary block" href="${esc(YT.watchUrl(v.youtube))}" target="_blank" rel="noopener noreferrer">${ICON.external}Open on YouTube</a>` : "";
   const removeBtn = v.kind === "osmosis" && !e.applied && !e.pending && !req && !sh.preview ? `<button class="btn quiet" data-action="remove-osmosis">Remove this Osmosis video</button>` : "";
   return `<div class="grabber"></div>
     <div class="sheet-head"><div><h2 id="sheet-title-${i}">${esc(v.title)}</h2>${crumbs ? `<p class="crumbs">${esc(crumbs)}${!v.file && v.kind !== "osmosis" ? " · no file on this Mac" : ""}</p>` : ""}</div>
@@ -584,7 +589,7 @@ function videoSheetHTML(sh, i) {
     ${panel}
     <div class="actions">
       ${canSend ? `<button class="btn primary block" data-action="preview" ${S.busy ? "disabled" : ""}>${S.busy === "preview" ? '<span class="spin"></span>' : ""}Send cards to item</button>` : ""}
-      ${playBtn}${removeBtn}
+      ${playBtn}${ytBtn}${removeBtn}
     </div>`;
 }
 
@@ -619,17 +624,23 @@ function tagsSheetHTML(sh, i) {
   const extraRows = extra.map((t) => `<label class="pick-row"><input type="checkbox" data-action="toggle-tag" data-tag="${esc(t)}" checked>
       <span class="txt"><span class="t">${esc(t.split("::").pop().replace(/^\d+_/, "").replace(/_/g, " "))}</span><span class="s">${esc(t.split("::")[1] || "")}</span></span></label>`).join("");
   const isNew = sh.mode === "osmosis-new";
+  const yt = isNew ? sh.yt : null;
+  let ytNote = "";
+  if (isNew && sh.linkError) ytNote = `<p class="field-note warn-text">${esc(sh.linkError)}</p>`;
+  else if (yt && yt.loading) ytNote = `<p class="field-note"><span class="spin"></span>Reading the title from YouTube</p>`;
+  else if (yt && yt.failed) ytNote = `<p class="field-note warn-text">Couldn't read the title, type it. <button class="link-btn" data-action="drop-link">Remove the link</button></p>`;
+  else if (yt) ytNote = `<p class="field-note">${esc(yt.title)}${yt.author ? " · " + esc(yt.author) : ""} <button class="link-btn" data-action="drop-link">Remove the link</button></p>`;
   return `<div class="grabber"></div>
-    <div class="sheet-head"><div><h2 id="sheet-title-${i}">${isNew ? "Add Osmosis video" : "AnKing tags"}</h2><p class="crumbs">${isNew ? "Type the title as Osmosis shows it" : esc(sh.title)}</p></div>
+    <div class="sheet-head"><div><h2 id="sheet-title-${i}">${isNew ? "Add Osmosis video" : "AnKing tags"}</h2><p class="crumbs">${isNew ? "Paste its YouTube link, or type the title" : esc(sh.title)}</p></div>
       <button class="icon-btn" data-action="close" aria-label="Close">${ICON.x}</button></div>
-    <div class="form-row"><label class="form-label" for="tag-q">${isNew ? "Title" : "Search tags"}</label>
-      <input id="tag-q" class="text-input" type="text" value="${esc(sh.q || "")}" autocomplete="off" enterkeyhint="search" placeholder="${isNew ? "Meningitis" : "Words of the lesson"}"></div>
+    <div class="form-row"><label class="form-label" for="tag-q">${isNew ? "Title or YouTube link" : "Search tags"}</label>
+      <input id="tag-q" class="text-input" type="text" value="${esc(sh.q || "")}" autocomplete="off" autocapitalize="off" enterkeyhint="search" placeholder="${isNew ? "Title or YouTube link" : "Words of the lesson"}">${ytNote}</div>
     <button class="btn secondary block" data-action="find-tags" ${sh.loading ? "disabled" : ""}>${sh.loading ? '<span class="spin"></span>' : ICON.search}Find matching tags</button>
     ${sh.searched ? `<p class="section-note" style="margin-top:16px">${(sh.suggestions || []).length ? "Tick the tags whose cards belong to this video" : "No tag matches these words. Try other words."}</p>` : ""}
     ${(rows || extraRows) ? `<div class="list picker-list">${extraRows}${rows}</div>` : ""}
     <div class="sheet-foot">
       <button class="btn secondary" data-action="close">Cancel</button>
-      <button class="btn primary" data-action="save-tags" ${isNew && !(sh.q || "").trim() ? "disabled" : ""}>${isNew ? "Add" : "Save"}${sh.selected.length ? " · " + sh.selected.length + (sh.selected.length > 1 ? " tags" : " tag") : ""}</button>
+      <button class="btn primary" data-action="save-tags" ${isNew && (!(sh.q || "").trim() || (yt && yt.loading)) ? "disabled" : ""}>${isNew ? "Add" : "Save"}${sh.selected.length ? " · " + sh.selected.length + (sh.selected.length > 1 ? " tags" : " tag") : ""}</button>
     </div>`;
 }
 
@@ -772,7 +783,65 @@ async function undo(sh) {
   S.busy = null; rerenderTopSheet(); renderView();
 }
 
+/* A YouTube link pasted in the Add Osmosis field: its title (cleaned into the topic) replaces the link, the
+   video id is kept with the entry, and the tag suggestions run on the topic. The same video twice opens the
+   one already there. */
+function existingYouTube(id) {
+  const hit = Object.entries(S.state.osmosis || {}).find(([, o]) => o && o.youtube === id);
+  return hit ? hit[0] : null;
+}
+
+function focusTitle() {
+  const el = $("#tag-q");
+  if (el) { el.focus(); const n = el.value.length; try { el.setSelectionRange(n, n); } catch (e) { /* not a text field */ } }
+}
+
+async function readYouTube(sh, id) {
+  const known = existingYouTube(id);
+  if (known) {
+    closeSheet();
+    openSheet({ type: "video", id: known });
+    toast("Already in your list");
+    return;
+  }
+  sh.linkError = "";
+  sh.yt = { id, loading: true };
+  rerenderTopSheet();
+  let info = null;
+  try { info = await backend.youtubeTitle({ id }); } catch (e) { info = null; }
+  if (!sh.yt || sh.yt.id !== id || S.sheets[S.sheets.length - 1] !== sh) return;     // changed meanwhile
+  if (info && info.title) {
+    sh.yt = { id, title: info.title, author: info.author || "" };
+    sh.q = YT.cleanTitle(info.title);
+    rerenderTopSheet();
+    focusTitle();
+    findTags(sh);
+  } else {
+    sh.yt = { id, failed: true };
+    sh.q = "";
+    rerenderTopSheet();
+    focusTitle();
+  }
+}
+
+/* true when the field held a link (read, or refused with a note) */
+function handleLink(sh) {
+  const q = (sh.q || "").trim();
+  if (sh.mode !== "osmosis-new" || !YT || !YT.looksLikeLink(q)) {
+    if (sh.linkError) { sh.linkError = ""; rerenderTopSheet(); focusTitle(); }
+    return false;
+  }
+  const id = YT.videoId(q);
+  if (!id) {
+    if (sh.linkError !== "Not a YouTube video link") { sh.linkError = "Not a YouTube video link"; rerenderTopSheet(); focusTitle(); }
+    return true;
+  }
+  if (!(sh.yt && sh.yt.id === id && sh.yt.loading)) readYouTube(sh, id);
+  return true;
+}
+
 async function findTags(sh) {
+  if (handleLink(sh)) return;
   const q = (sh.q || "").trim();
   if (!q) return;
   sh.loading = true; rerenderTopSheet();
@@ -787,13 +856,17 @@ async function saveTags(sh) {
   try {
     if (sh.mode === "osmosis-new") {
       const title = (sh.q || "").trim();
-      if (!title) return;
-      const r = await backend.addOsmosis({ title, tags: sh.selected });
+      if (!title || (sh.yt && sh.yt.loading)) return;
+      if (handleLink(sh)) return;                     // still a link: read it first
+      const body = { title, tags: sh.selected };
+      if (sh.yt && sh.yt.id) body.youtube = sh.yt.id;
+      const r = await backend.addOsmosis(body);
       S.state = await backend.state(); VIDEO_CACHE = null;
       closeSheet();
       renderView();
       await loadCounts([r.id]);
       openSheet({ type: "video", id: r.id });
+      if (r.existing) toast("Already in your list");
     } else {
       const e = await backend.tags({ id: sh.id, tags: sh.selected });
       setEntry(sh.id, e);
@@ -850,6 +923,7 @@ document.addEventListener("click", async (ev) => {
       break;
     case "add-osmosis": openSheet({ type: "tags", mode: "osmosis-new", q: "", selected: [], suggestions: [], searched: false }); setTimeout(() => { const i = $("#tag-q"); if (i) i.focus(); }, 60); break;
     case "find-tags": findTags(sh); break;
+    case "drop-link": sh.yt = null; sh.linkError = ""; rerenderTopSheet(); focusTitle(); break;
     case "toggle-tag": {
       const tag = el.dataset.tag;
       sh.selected = el.checked ? [...new Set(sh.selected.concat(tag))] : sh.selected.filter((x) => x !== tag);
@@ -888,7 +962,9 @@ document.addEventListener("input", (ev) => {
   } else if (el.id === "tag-q" && sh) {
     sh.q = el.value;
     const btn = document.querySelector(`#sheets .layer:last-child [data-action="save-tags"]`);
-    if (btn && sh.mode === "osmosis-new") btn.disabled = !el.value.trim();
+    if (btn && sh.mode === "osmosis-new") btn.disabled = !el.value.trim() || !!(sh.yt && sh.yt.loading);
+    // a pasted YouTube link is read at once
+    if (sh.mode === "osmosis-new" && YT && (YT.videoId(el.value.trim()) || sh.linkError)) handleLink(sh);
   }
 });
 
