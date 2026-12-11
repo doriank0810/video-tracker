@@ -94,6 +94,7 @@ const localBackend = {
   undo: (b) => api("/api/undo", b),
   addOsmosis: (b) => api("/api/osmosis", b),
   youtubeTitle: (b) => api("/api/youtube-title", b),
+  repairLinks: () => api("/api/osmosis/repair", {}),
   removeOsmosis: (b) => api("/api/osmosis/remove", b),
   play: (b) => api("/api/play", b),
   refresh: () => api("/api/refresh", {}),
@@ -101,7 +102,7 @@ const localBackend = {
 };
 
 const YT = window.VTYouTube || null;          // web/youtube.js: reading a pasted YouTube link
-const backend = window.VTOnline ? window.VTOnline.backend({ render: onRemoteChange, toast }) : localBackend;
+const backend = window.VTOnline ? window.VTOnline.backend({ render: onRemoteChange, toast, typing: unsavedTyping }) : localBackend;
 const ONLINE = !!backend.online;
 
 /* ---------- data ---------- */
@@ -441,7 +442,7 @@ function closeSheet() {
   layer.querySelectorAll(".backdrop, .sheet").forEach((el) => el.classList.add("leaving"));
   S.sheets.pop();
   if (!S.sheets.length) document.documentElement.classList.remove("no-scroll");
-  setTimeout(() => layer.remove(), 170);
+  setTimeout(() => { layer.remove(); if (backend.idle) backend.idle(); }, 170);
 }
 
 function rerenderTopSheet() {
@@ -508,9 +509,9 @@ function videoSheetHTML(sh, i) {
   const tags = tagsOf(v);
   const c = S.counts[v.id];
   let cards;
-  if (ONLINE && tags.length && !c) cards = `<p class="notice">No card numbers yet. They come from the Mac when Anki is open.</p>`;
+  if (!tags.length) cards = "";
+  else if (ONLINE && !c) cards = `<p class="notice">No card numbers yet. They come from the Mac when Anki is open.</p>`;
   else if (!ONLINE && (!S.status.anki || S.countsError === "anki_closed")) cards = `<p class="notice">Anki is closed</p>`;
-  else if (!tags.length) cards = `<p class="notice">No AnKing tag is linked to this video yet.</p>`;
   else if (!c) cards = `<p class="notice">Counting cards</p>`;
   else cards = `<div class="nums">
       <div class="num-cell"><b>${fmtInt(c.total)}</b><span>cards</span></div>
@@ -519,7 +520,9 @@ function videoSheetHTML(sh, i) {
       ${c.studied_suspended && !e.applied ? `<p class="tagline">${fmtInt(c.studied_suspended)} suspended ${c.studied_suspended === 1 ? "card was" : "cards were"} already studied: ${c.studied_suspended === 1 ? "it stays" : "they stay"} suspended when you send.</p>` : ""}
       ${ONLINE ? `<p class="tagline">Numbers from the Mac, ${esc(backend.timeAgo(backend.countsAt()))}${e.tags && timeOf(e.updated) > timeOf(backend.countsAt()) ? ", before your last tag change" : ""}.</p>` : ""}`;
   const tagNames = tags.map((t) => t.split("::").pop().replace(/^\d+_/, "").replace(/_/g, " "));
-  const tagline = `<p class="tagline">${tags.length ? (tags.length > 1 ? "Tags: " : "Tag: ") + `<span class="tagname">${esc(tagNames.join(" + "))}</span>` + (e.tags ? " (picked by you)" : v.how === "fuzzy" ? " (close match)" : "") + " · " : ""}<button class="link" data-action="edit-tags">${tags.length ? "Change" : "Pick tags"}</button></p>`;
+  // no tag yet: the next step is picking them, from suggestions already searched with its title
+  const tagline = !tags.length ? `<button class="btn primary block" data-action="edit-tags">${ICON.search}Pick the matching tags</button>`
+    : `<p class="tagline">${tags.length ? (tags.length > 1 ? "Tags: " : "Tag: ") + `<span class="tagname">${esc(tagNames.join(" + "))}</span>` + (e.tags ? " (picked by you)" : v.how === "fuzzy" ? " (close match)" : "") + " · " : ""}<button class="link" data-action="edit-tags">${tags.length ? "Change" : "Pick tags"}</button></p>`;
 
   let panel = "";
   const req = openRequest(v.id);
@@ -640,7 +643,7 @@ function tagsSheetHTML(sh, i) {
     ${(rows || extraRows) ? `<div class="list picker-list">${extraRows}${rows}</div>` : ""}
     <div class="sheet-foot">
       <button class="btn secondary" data-action="close">Cancel</button>
-      <button class="btn primary" data-action="save-tags" ${isNew && (!(sh.q || "").trim() || (yt && yt.loading)) ? "disabled" : ""}>${isNew ? "Add" : "Save"}${sh.selected.length ? " · " + sh.selected.length + (sh.selected.length > 1 ? " tags" : " tag") : ""}</button>
+      <button class="btn primary" data-action="save-tags" ${isNew && (!(sh.q || "").trim() || sh.saving) ? "disabled" : ""}>${sh.saving ? '<span class="spin"></span>' : ""}${isNew ? "Add" : "Save"}${sh.selected.length ? " · " + sh.selected.length + (sh.selected.length > 1 ? " tags" : " tag") : ""}</button>
     </div>`;
 }
 
@@ -796,32 +799,36 @@ function focusTitle() {
   if (el) { el.focus(); const n = el.value.length; try { el.setSelectionRange(n, n); } catch (e) { /* not a text field */ } }
 }
 
-async function readYouTube(sh, id) {
+/* true once the title is in the field; false when it could not be read (the note says so) or the sheet moved on */
+function readYouTube(sh, id, saving) {
   const known = existingYouTube(id);
   if (known) {
     closeSheet();
     openSheet({ type: "video", id: known });
     toast("Already in your list");
-    return;
+    return Promise.resolve(false);
   }
   sh.linkError = "";
   sh.yt = { id, loading: true };
   rerenderTopSheet();
-  let info = null;
-  try { info = await backend.youtubeTitle({ id }); } catch (e) { info = null; }
-  if (!sh.yt || sh.yt.id !== id || S.sheets[S.sheets.length - 1] !== sh) return;     // changed meanwhile
-  if (info && info.title) {
-    sh.yt = { id, title: info.title, author: info.author || "" };
-    sh.q = YT.cleanTitle(info.title);
-    rerenderTopSheet();
-    focusTitle();
-    findTags(sh);
-  } else {
+  sh.ytWait = (async () => {
+    let info = null;
+    try { info = await backend.youtubeTitle({ id }); } catch (e) { info = null; }
+    if (!sh.yt || sh.yt.id !== id || S.sheets[S.sheets.length - 1] !== sh) return false;     // changed meanwhile
+    if (info && info.title) {
+      sh.yt = { id, title: info.title, author: info.author || "" };
+      sh.q = YT.cleanTitle(info.title);
+      rerenderTopSheet();
+      if (!saving && !sh.saving) { focusTitle(); findTags(sh); }
+      return true;
+    }
     sh.yt = { id, failed: true };
     sh.q = "";
     rerenderTopSheet();
     focusTitle();
-  }
+    return false;
+  })();
+  return sh.ytWait;
 }
 
 /* true when the field held a link (read, or refused with a note) */
@@ -852,12 +859,30 @@ async function findTags(sh) {
   sh.loading = false; rerenderTopSheet();
 }
 
+/* Add with a link still in the field (its title not read yet, or still being read): the title is read first.
+   A link is never saved as the title: if YouTube does not answer, the sheet stays open and says so. */
+async function titleForSave(sh) {
+  const q = (sh.q || "").trim();
+  if (!YT || !YT.looksLikeLink(q)) return q;
+  const id = YT.videoId(q);
+  if (!id) { handleLink(sh); return ""; }                       // not a YouTube link: the note says so
+  sh.saving = true;
+  rerenderTopSheet();
+  const ok = await (sh.yt && sh.yt.id === id && sh.yt.loading && sh.ytWait ? sh.ytWait : readYouTube(sh, id, true));
+  sh.saving = false;
+  if (S.sheets[S.sheets.length - 1] !== sh) return "";          // closed, or the video was already there
+  rerenderTopSheet();
+  const title = (sh.q || "").trim();
+  if (!ok || !title || YT.looksLikeLink(title)) { focusTitle(); return ""; }
+  return title;
+}
+
 async function saveTags(sh) {
   try {
     if (sh.mode === "osmosis-new") {
-      const title = (sh.q || "").trim();
-      if (!title || (sh.yt && sh.yt.loading)) return;
-      if (handleLink(sh)) return;                     // still a link: read it first
+      if (sh.saving) return;
+      const title = await titleForSave(sh);
+      if (!title) return;
       const body = { title, tags: sh.selected };
       if (sh.yt && sh.yt.id) body.youtube = sh.yt.id;
       const r = await backend.addOsmosis(body);
@@ -902,7 +927,8 @@ document.addEventListener("click", async (ev) => {
       break;
     case "edit-tags": {
       const v = videoById(sh.id);
-      const t = { type: "tags", mode: "video", id: v.id, title: v.title, q: v.title.replace(/\[[^\]]*\]/g, "").trim(), selected: tagsOf(v).slice(), suggestions: [], searched: false };
+      const q = YT && YT.looksLikeLink(v.title) ? "" : v.title.replace(/\[[^\]]*\]/g, "").trim();
+      const t = { type: "tags", mode: "video", id: v.id, title: v.title, q, selected: tagsOf(v).slice(), suggestions: [], searched: false };
       openSheet(t);
       findTags(t);
       break;
@@ -962,7 +988,7 @@ document.addEventListener("input", (ev) => {
   } else if (el.id === "tag-q" && sh) {
     sh.q = el.value;
     const btn = document.querySelector(`#sheets .layer:last-child [data-action="save-tags"]`);
-    if (btn && sh.mode === "osmosis-new") btn.disabled = !el.value.trim() || !!(sh.yt && sh.yt.loading);
+    if (btn && sh.mode === "osmosis-new") btn.disabled = !el.value.trim() || !!sh.saving;
     // a pasted YouTube link is read at once
     if (sh.mode === "osmosis-new" && YT && (YT.videoId(el.value.trim()) || sh.linkError)) handleLink(sh);
   }
@@ -992,6 +1018,15 @@ function renderFresh() {
 function sheetHasFocus() {
   const a = document.activeElement;
   return !!(a && a.closest && a.closest("#sheets") && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));
+}
+
+/* something typed or ticked that a reload would lose (the online page waits for it before it reloads itself
+   with a new version): a tag sheet, a field of a sheet in use, or the sign-in form filled in */
+function unsavedTyping() {
+  if (S.sheets.some((sh) => sh.type === "tags")) return true;
+  const form = document.getElementById("signin");
+  if (form && Array.from(form.querySelectorAll("input")).some((i) => i.value)) return true;
+  return sheetHasFocus();
 }
 
 /* the online copy changed (online page only): show the new data without losing what he is typing */
@@ -1024,6 +1059,10 @@ async function start() {
     return;
   }
   renderView();
+  // Osmosis videos still titled with a pasted link (an older page): the Mac reads their titles
+  backend.repairLinks().then(async (r) => {
+    if (r && r.repaired) { S.state = await backend.state(); VIDEO_CACHE = null; renderFresh(); }
+  }).catch(() => { /* tried again at the next load */ });
   if (S.status.anki) { await loadCounts(); renderBody(); refreshTop(); }
   const tick = async () => {
     await refreshStatus();

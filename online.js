@@ -22,6 +22,7 @@
   const DOC_KEY = "videoTracker.doc";
   const MINE_KEY = "videoTracker.mine";       // request ids made on this device: their answers pop up
   const SEEN_KEY = "videoTracker.seen";       // answers already shown
+  const RELOADED_KEY = "videoTracker.reloadedForUpdate";   // sessionStorage: when the page last reloaded itself
   const POLL_MS = 45000;
   const WAIT_POLL_MS = 8000;
   const PUSH_DELAY = 1200;
@@ -58,6 +59,10 @@
   const youtubeOk = (v) => typeof v === "string" && YOUTUBE_ID.test(v);
   const idSet = (ids) => (ids instanceof Set ? ids : new Set(Array.isArray(ids) ? ids : []));
   const osmosisId = (id, cat) => OSMOSIS_ID.test(id) && !cat.has(id);
+  // text meant as a link rather than a title (same test as store.LINK and youtube.js): never an Osmosis title
+  const LINK = /^\s*(?:[a-z][a-z0-9+.-]*:\/\/|www\.|m\.youtube\.|music\.youtube\.|youtube\.com\/|youtu\.be\/)/i;
+  const NO_TITLE = "Couldn't read the title, type it";
+  const linkTitle = (t) => typeof t === "string" && LINK.test(t);
 
   function stable(x) {
     if (Array.isArray(x)) return "[" + x.map(stable).join(",") + "]";
@@ -165,6 +170,42 @@
     if (e.applied || e.pending) return "Its cards are in an item: undo that first";
     if (st.open[id]) return "A request for this video is waiting for the Mac";
     return "";
+  }
+
+  /** An Osmosis video saved with its YouTube link as title (link, by an older page) gets the video id and the
+      real title; its marks, item and tags stay. When another entry already has that video, this one is merged
+      into it (marks of the newer of the two first, tags of both) and removed, unless its cards are in an item
+      or a request for it waits. Same rules as store.repair_osmosis_link. Returns the id kept, or null when
+      nothing changed (the entry changed meanwhile). */
+  function repairOsmosis(doc, id, yt, title, link) {
+    title = String(title || "").split(/\s+/).filter(Boolean).join(" ").slice(0, 200);
+    if (!youtubeOk(yt) || !title || linkTitle(title)) return null;
+    const osm = obj(doc.osmosis);
+    const o = osm[id];
+    if (!isObj(o) || o.removed || o.title !== link || youtubeOk(o.youtube)) return null;
+    const other = Object.keys(osm).find((k) => k !== id && isObj(osm[k]) && !osm[k].removed && osm[k].youtube === yt);
+    const st = stateView(doc);
+    const busy = st.open[id] || (st.videos[id] && (st.videos[id].applied || st.videos[id].pending));
+    if (!other || busy) {
+      o.youtube = yt;
+      o.title = title;
+      o.updated = later(o.updated);
+      return id;
+    }
+    const dup = obj(doc.videos[id]);
+    const keep = isObj(doc.videos[other]) ? doc.videos[other] : (doc.videos[other] = { status: null, date: null, item: null, updated: null });
+    const [first, second] = tsMs(dup.updated) > tsMs(keep.updated) ? [dup, keep] : [keep, dup];
+    const src = first.status ? first : second;
+    keep.status = src.status ?? null;
+    keep.date = src.date ?? null;
+    keep.item = first.item || second.item || null;
+    if ("tags" in keep || "tags" in dup) {
+      keep.tags = [...new Set([...(Array.isArray(keep.tags) ? keep.tags : []), ...(Array.isArray(dup.tags) ? dup.tags : [])])].slice(0, 30);
+    }
+    keep.updated = later(tsMs(dup.updated) > tsMs(keep.updated) ? dup.updated : keep.updated);
+    osm[id] = { removed: true, updated: later(o.updated) };
+    delete doc.videos[id];
+    return other;
   }
 
   /** The catalog videos with a file on the Mac (the Mac publishes them in the row), or null before the Mac's
@@ -352,7 +393,7 @@
     return t.slice(0, 90).trimEnd();
   }
 
-  const pure = { tsMs, stamp, later, stable, emptyDoc, mergeDocs, stateView, requestAt, removeOsmosisError, fileIds,
+  const pure = { tsMs, stamp, later, stable, emptyDoc, mergeDocs, stateView, requestAt, removeOsmosisError, repairOsmosis, linkTitle, fileIds,
     decodeTags, words, ratio, titleScore, suggest, safeTitle, describe, source };
 
   if (typeof window === "undefined") {           // loaded by the tests in node
@@ -555,7 +596,35 @@
         hooks.render();
         if (again) { again = false; schedule(0); }
         else schedule(waitingOnMac() ? WAIT_POLL_MS : POLL_MS);
+        if (state === "idle") repairLinks();
       }
+    }
+
+    /* Osmosis videos saved with a YouTube link as title (by an older copy of this page): after a sync, the
+       title is read from YouTube and the entry repaired (repairOsmosis). A failed lookup is left for the next
+       load of the page; the Mac repairs them too when it syncs. */
+    const linkTried = new Set();
+    let repairing = false;
+    async function repairLinks() {
+      const Y = window.VTYouTube;
+      if (!Y || repairing || !session) return;
+      const todo = Object.entries(doc.osmosis).filter(([id, o]) => isObj(o) && !o.removed && !youtubeOk(o.youtube)
+        && typeof o.title === "string" && Y.videoId(o.title) && !linkTried.has(id));
+      if (!todo.length) return;
+      repairing = true;
+      let n = 0;
+      try {
+        for (const [id, o] of todo) {
+          linkTried.add(id);
+          const yt = Y.videoId(o.title);
+          let info;
+          try { info = await api.youtubeTitle({ id: yt }); } catch (e) { continue; }
+          if (repairOsmosis(doc, id, yt, Y.cleanTitle(info.title), o.title)) n++;
+        }
+      } finally {
+        repairing = false;
+      }
+      if (n) { changed(); hooks.render(); }
     }
 
     // a request is waiting and the Mac can do it now: look for the answer more often
@@ -623,10 +692,35 @@
       });
     }
 
+    /* New versions of the page: the worker looks for one at every load and whenever the page comes back. When
+       a new one takes over, the page reloads once to run it, but never while he is typing in a sheet or the
+       sign-in form (then it waits until that closes). Offline, the cached page keeps working. */
+    let reloadWanted = false;
+    function reloadForUpdate() {
+      if (!reloadWanted || (hooks.typing && hooks.typing())) return;
+      let last = 0;
+      try { last = Number(sessionStorage.getItem(RELOADED_KEY) || 0); } catch (e) { /* private mode */ }
+      if (Date.now() - last < 30000) return;             // reloaded for an update just now: never a loop
+      reloadWanted = false;
+      try { sessionStorage.setItem(RELOADED_KEY, String(Date.now())); } catch (e) { /* private mode */ }
+      location.reload();
+    }
+
     function registerWorker() {
       if (!("serviceWorker" in navigator)) return;
       if (location.protocol !== "https:" && location.hostname !== "localhost" && location.hostname !== "127.0.0.1") return;
-      navigator.serviceWorker.register("sw.js").catch(() => {});
+      const sw = navigator.serviceWorker;
+      let controlled = !!sw.controller;
+      sw.addEventListener("controllerchange", () => {
+        if (!controlled) { controlled = true; return; }  // first visit: the worker took over this same version
+        reloadWanted = true;
+        reloadForUpdate();
+      });
+      sw.register("sw.js").then((reg) => {
+        const check = () => { reg.update().catch(() => { /* offline: the cached page goes on */ }); };
+        check();
+        document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") check(); });
+      }).catch(() => {});
     }
 
     /* ----- what app.js calls (same names and answers as the Mac's /api) ----- */
@@ -705,7 +799,7 @@
 
       async bootstrap() {
         registerWorker();
-        if (!session) await signInScreen();
+        if (!session) { await signInScreen(); reloadForUpdate(); }
         document.getElementById("view").innerHTML = '<p class="loading">Loading</p>';
         try {
           const r = await fetch("catalog.json", { cache: "no-cache" });
@@ -812,6 +906,7 @@
       async addOsmosis(b) {
         const title = String(b.title || "").split(/\s+/).filter(Boolean).join(" ").slice(0, 200);
         if (!title) throw err("Type the Osmosis video's title");
+        if (linkTitle(title)) throw err(NO_TITLE);
         const yt = b.youtube || null;
         if (yt !== null && !youtubeOk(yt)) throw err("Not a YouTube video id");
         const same = yt && Object.keys(view().osmosis).find((k) => view().osmosis[k].youtube === yt);
@@ -884,6 +979,7 @@
       },
 
       timeAgo,
+      idle: () => reloadForUpdate(),                 // a sheet closed: a waiting update can reload now
       syncNow: () => schedule(0),
       signOut,
     };

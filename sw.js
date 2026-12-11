@@ -1,6 +1,6 @@
 /* Video Tracker online page: keeps the page and the video list on the phone for offline use.
    Supabase calls are never cached. Written by build_site.py; the cache name changes with every build. */
-const CACHE = "vt-9eda39dc6fd7";
+const CACHE = "vt-6033d783aaa1";
 const SHELL = ["./", "index.html", "app.js", "online.js", "youtube.js", "styles.css", "manifest.webmanifest", "icon.svg", "icon-180.png", "icon-192.png", "icon-512.png", "catalog.json", "tags.json"];
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE)
